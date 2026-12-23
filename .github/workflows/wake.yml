@@ -1,0 +1,24 @@
+name: Wake Render
+on:
+  schedule:
+    # UTC, 06:58 and 12:53 Moscow time. No Telegram updates or credentials.
+    - cron: '58 3 * * *'
+    - cron: '53 9 * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wait for the webhook server
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            code=$(curl --silent --show-error --max-time 85 --output /dev/null --write-out '%{http_code}' https://tarot-bot-1-i003.onrender.com/) || code=000
+            echo "Render GET returned $code"
+            # python-telegram-bot only accepts POST at the webhook.
+            if [[ "$code" == 405 ]]; then exit 0; fi
+            sleep 5
+          done
+          exit 1
