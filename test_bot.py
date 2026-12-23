@@ -212,7 +212,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict(bot.os.environ, BASE_URL="https://example.org"):
             bot.main()
         jobs = run.call_args.args[0].job_queue.jobs()
-        self.assertEqual(len([j for j in jobs if not j.name.startswith("recover_")]), 5)
+        self.assertEqual(len([j for j in jobs if not j.name.startswith("recover_")]), 6)
 
     async def test_auto_not_approved(self):
         self.sheet.row_values.return_value = [""] * 7 + ["Текст", "7"]

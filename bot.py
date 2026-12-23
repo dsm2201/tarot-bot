@@ -1,5 +1,6 @@
 import os
 import asyncio
+import funnel
 import hashlib
 from storage import MSK, State, sheets
 import random
@@ -52,6 +53,7 @@ CHANNEL_LINK = os.getenv("CHANNEL_LINK")
 
 # Локальные файлы, которые ещё используем
 STATE = State()
+SERIES = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEXTS_DIR = os.path.join(BASE_DIR, "texts")
@@ -92,6 +94,7 @@ def get_admin_keyboard():
         [InlineKeyboardButton("📊 Статистика →", callback_data="st:stats_menu")],
         [InlineKeyboardButton("👥 Список пользователей →", callback_data="st:users_menu")],
         [InlineKeyboardButton("🔄 Обновить попытки", callback_data="st:reset_attempts")],
+        [InlineKeyboardButton("🌿 Воронка от Тати", callback_data="st:series")],
         [InlineKeyboardButton("📤 Авторассылка →", callback_data="st:auto_nurture_menu")], # <-- НОВАЯ КНОПКА
     ])
 
@@ -225,6 +228,8 @@ def save_last_report_ts(ts):
 
 
 def restore_user(uid, data):
+    data["series"] = funnel.active(STATE, uid, datetime.now(MSK))
+    data["series_done"] = bool(funnel.enrolled(STATE, uid)) or bool(STATE.data.get(f"lead:{uid}"))
     data["mail"] = STATE.data.get(f"mail:{uid}", "legacy")
     for kind in ("meta", "dice"):
         key = f"{kind}:{uid}"
@@ -234,20 +239,25 @@ def restore_user(uid, data):
 
 
 def receives(uid):
-    return STATE.data.get(f"mail:{uid}") != "off"
+    preference = STATE.data.get(f"mail:{uid}")
+    if preference is None and SERIES:
+        return funnel.active(STATE, uid, datetime.now(MSK))
+    return preference != "off"
 
 
-async def deliver(bot, uid, text):
+async def deliver(bot, uid, text, *, guard=None, **options):
     if not receives(uid):
         return False
     await asyncio.sleep(0.06)
+    if not receives(uid) or (guard and not guard()):
+        return False
     try:
-        await bot.send_message(chat_id=uid, text=text)
+        await bot.send_message(chat_id=uid, text=text, **options)
     except RetryAfter as exc:
         await asyncio.sleep(float(exc.retry_after) + 1)
-        if not receives(uid):
+        if not receives(uid) or (guard and not guard()):
             return False
-        await bot.send_message(chat_id=uid, text=text)
+        await bot.send_message(chat_id=uid, text=text, **options)
     return True
 
 
@@ -519,7 +529,7 @@ def build_main_keyboard(user_data: dict) -> InlineKeyboardMarkup:
     mail = user_data.get("mail", "legacy")
     controls = []
     if mail != "on":
-        controls.append(InlineKeyboardButton("🔔 Получать подсказки", callback_data="subscribe"))
+        controls.append(InlineKeyboardButton("🔔 Подсказки и серия Тати", callback_data="subscribe"))
     if mail != "off":
         controls.append(InlineKeyboardButton("🔕 Отписаться", callback_data="unsubscribe"))
     keyboard = [
@@ -529,6 +539,11 @@ def build_main_keyboard(user_data: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(dice_text, callback_data="dice_today")],
         [InlineKeyboardButton("📚 Запись на расклад", callback_data="packs_menu")],
     ]
+    if SERIES and mail != "off":
+        if user_data.get("series"):
+            keyboard.append([InlineKeyboardButton("Остановить серию", callback_data="series:stop")])
+        elif not user_data.get("series_done") and STATE.data.get("series_version") != "paused":
+            keyboard.append([InlineKeyboardButton("🌿 14 дней с Тати", callback_data="series:info")])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -863,6 +878,8 @@ async def auto_nurture_broadcast(context: ContextTypes.DEFAULT_TYPE):
         if not user_id_str.isascii() or not user_id_str.isdigit() or int(user_id_str) <= 0:
             continue
 
+        if funnel.active(STATE, user_id_str, datetime.now(MSK)) or STATE.data.get(f"lead:{user_id_str}"):
+            continue
         last_sent_date = last_sent_date_per_user_id.get(user_id_str)
         # Отправляем, если:
         # a) Пользователь никогда не получал это сообщение (last_sent_date is None)
@@ -1181,14 +1198,42 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     restore_user(user_id, user_data)
     if data.startswith("st:") or data in ("main_menu", "packs_menu"):
         user_data.pop("request", None)
+    if data in ("consent:yes", "consent:no"):
+        if SERIES and update.effective_chat.type == "private":
+            await funnel.consent(query, STATE, SERIES, data.split(":")[1])
+        return
+    if data.startswith("series:"):
+        if not SERIES or update.effective_chat.type != "private":
+            return
+        parts = data.split(":")
+        if len(parts) == 2 and parts[1] in ("info", "join", "stop"):
+            try:
+                await funnel.user_action(query, STATE, SERIES, parts[1])
+            except Exception as exc:
+                print("Series settings:", type(exc).__name__)
+                await query.message.reply_text("Не удалось проверить настройки. Попробуйте позже.")
+            return
+        if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in ("packs", "menu", "request"):
+            return
+        data = funnel.ACTIONS[parts[2]]
+        try:
+            await sheets(funnel.log, SERIES[1], user_id, parts[1], "click")
+        except Exception as exc:
+            print("Series click:", type(exc).__name__)
+        await sheets(log_action_to_sheet, user, "series_click", parts[1])
     if data in ("subscribe", "unsubscribe"):
         value = "on" if data == "subscribe" else "off"
         await sheets(STATE.put, f"mail:{user_id}", value)
-        user_data["mail"] = value
+        if value == "off" and SERIES and funnel.active(STATE, user_id, datetime.now(MSK)):
+            await sheets(STATE.put, f"series:{user_id}", "stopped")
+            await sheets(funnel.log, SERIES[1], user_id, 0, "stop")
+        restore_user(user_id, user_data)
         await query.message.reply_text(
             "Рассылки в личные сообщения включены." if value == "on" else
             "Рассылки отключены. Бот по-прежнему отвечает на команды.",
             reply_markup=build_main_keyboard(user_data))
+        if value == "on" and SERIES and not funnel.enrolled(STATE, user_id):
+            await funnel.user_action(query, STATE, SERIES, "join")
 
     elif data.startswith("request:"):
         await confirm_request(update, context, data)
@@ -1265,6 +1310,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
         
     elif data == "packs_menu":
+        await sheets(log_action_to_sheet, user, "pack_open", "bot")
         # подменю с раскладами (генерируем из PACKS_DATA)
         packs_keyboard = [
             [InlineKeyboardButton("📝 Свой запрос", callback_data="pack:other")],
@@ -1292,6 +1338,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # показать описание выбранного расклада и кнопку "выбрать"
         code = data.split(":", 1)[1]
         title, desc, filename = get_pack_description(code)
+        if code in PACKS_DATA:
+            await sheets(log_action_to_sheet, user, "pack_view", code)
     
         text = f"{title}\n\n{desc}"
     
@@ -1357,6 +1405,13 @@ async def confirm_request(update, context, data):
         print("Request save failed", type(exc).__name__)
         await q.message.reply_text("Не удалось подтвердить запись. Для связи напишите @Tatiataro18.")
         return
+    STATE.data[f"lead:{user.id}"] = "new"
+    if SERIES and funnel.active(STATE, user.id, datetime.now(MSK)):
+        try:
+            await sheets(STATE.put, f"series:{user.id}", "stopped")
+            await sheets(funnel.log, SERIES[1], user.id, 0, "request")
+        except Exception as exc:
+            print("Series lead:", type(exc).__name__)
     for admin in ADMIN_IDS:
         try:
             await context.bot.send_message(chat_id=admin, text=(
@@ -1464,6 +1519,14 @@ async def handle_stats_callback(update: Update, context: ContextTypes.DEFAULT_TY
     action = parts[1]
 
     # --- НОВОЕ ДЕЙСТВИЕ ДЛЯ АВТОРАССЫЛКИ (исправлено для настроек в строке 1 и HTML) ---
+    if action.startswith("series"):
+        try:
+            await funnel.admin(query, STATE, SERIES, parts)
+        except Exception as exc:
+            print("Series admin:", type(exc).__name__)
+            await query.message.reply_text("Проверьте листы воронки и доступ к Google Таблицам.")
+        return
+
     if action in ("auto_enable", "auto_pause"):
         fingerprint = ""
         if action == "auto_enable":
@@ -2110,6 +2173,8 @@ async def nurture_job(context: ContextTypes.DEFAULT_TYPE):
 
     statuses = {}
     for uid, (first_dt, _, card_key) in by_user.items():
+        if funnel.enrolled(STATE, uid) or STATE.data.get(f"lead:{uid}") or not receives(uid):
+            continue
         days = (now.date() - first_dt.date()).days
         try:
             cm = await bot.get_chat_member(chat_id=channel_id, user_id=int(uid))
@@ -2159,6 +2224,8 @@ async def daily_reminder_job(context: ContextTypes.DEFAULT_TYPE):
 
     sent = failed = 0
     for uid in unique_ids:
+        if funnel.active(STATE, uid, datetime.now(MSK)):
+            continue
         try:
             sent += int(await deliver(bot, uid, text))
         except Exception:
@@ -2184,7 +2251,14 @@ async def scheduled(context):
     await sheets(STATE.finish, row, result or "finished")
 
 
+async def series_job(context):
+    if not SERIES:
+        return "unavailable"
+    return await funnel.run(context, STATE, SERIES, GS_ACTIONS_WS, CHANNEL_USERNAME, CHANNEL_LINK, deliver)
+
+
 def main():
+    global SERIES
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN не задан")
 
@@ -2192,6 +2266,13 @@ def main():
     init_gs_client()
     if GS_SHEET is not None:
         STATE.connect(GS_SHEET)
+        try:
+            SERIES = funnel.connect(GS_SHEET)
+            funnel.initialize(STATE, SERIES)
+            print("Series ready", flush=True)
+        except Exception as exc:
+            SERIES = None
+            print("Series unavailable:", type(exc).__name__, flush=True)
         CARD_OF_DAY_STATUS["enabled"] = STATE.data.get("card_mode") != "manual"
     elif GS_SERVICE_JSON and GS_SHEET_ID:
         raise RuntimeError("Google Sheets unavailable")
@@ -2224,6 +2305,7 @@ def main():
         ("card_of_day", 7, 5, send_card_of_the_day_to_channel),
         ("daily_reminder", 7, 6, daily_reminder_job),
         ("nurture", 7, 10, nurture_job),
+        ("series", 7, 9, series_job),
         ("auto_nurture_job", 13, 0, auto_nurture_broadcast),
     ):
         job_queue.run_daily(scheduled, time=dt_time(hour - 3, minute, tzinfo=UTC), name=name,
