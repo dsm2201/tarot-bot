@@ -8,7 +8,22 @@ import bot
 class BotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sheet = Mock()
+        self.rows = [["job", "date_msk", "started", "status"]]
         state = bot.State()
+        state.settings = Mock()
+        state.settings.get_all_values.return_value = [["card_mode", "auto"]]
+        state.jobs = Mock()
+        state.jobs.get_all_values.return_value = self.rows
+
+        def append(row, **kwargs):
+            self.rows.append(row)
+            return {"updates": {"updatedRange": f"bot_jobs!A{len(self.rows)}:D{len(self.rows)}"}}
+
+        def update(range_name, values, **kwargs):
+            self.rows[int(range_name[1:])-1][3] = values[0][0]
+
+        state.jobs.append_row.side_effect = append
+        state.jobs.update.side_effect = update
         state.put = Mock(side_effect=state.data.__setitem__)
         state.request = Mock(return_value=7)
         self.enterContext(patch.object(bot, "STATE", state))
@@ -22,7 +37,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.q.message = self.msg
         self.u = SimpleNamespace(update_id=1, effective_chat=self.chat, effective_user=self.user,
                                  message=self.msg, callback_query=self.q, effective_message=self.msg)
-        self.ctx = SimpleNamespace(user_data={}, bot=AsyncMock(), args=[])
+        self.ctx = SimpleNamespace(user_data={}, bot_data={}, bot=AsyncMock(), args=[])
         self.enterContext(patch.multiple(
             bot, GS_AUTO_NURTURE_WS=self.sheet, ADMIN_IDS={42}, CHANNEL_LINK="https://t.me/example",
             GS_USERS_WS=None, GS_ACTIONS_WS=None, GS_NURTURE_WS=None, GS_CARD_OF_DAY_WS=None,
@@ -92,6 +107,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.chat.send_photo.await_count, 4)
 
     async def test_manual_card(self):
+        bot.STATE.settings.get_all_values.return_value = [["card_mode", "manual"]]
         card = {"file_name": "0_durak.jpg", "text": "Карта", "card_title": "Шут"}
         with patch.object(bot, "load_card_of_the_day", return_value=card):
             await bot.send_card_of_the_day_to_channel(self.ctx)
@@ -212,7 +228,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 patch.dict(bot.os.environ, BASE_URL="https://example.org"):
             bot.main()
         jobs = run.call_args.args[0].job_queue.jobs()
-        self.assertEqual(len([j for j in jobs if not j.name.startswith("recover_")]), 6)
+        self.assertEqual(len([j for j in jobs if not j.name.startswith("recover_")]), 7)
+        self.assertEqual({j.name for j in jobs if j.callback == bot.card_tick},
+                         {"card_of_day", "card_recovery"})
 
     async def test_auto_not_approved(self):
         self.sheet.row_values.return_value = [""] * 7 + ["Текст", "7"]
@@ -253,21 +271,75 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_message.assert_not_awaited()
         bot.STATE.request.assert_not_called()
 
+    def morning(self, hour=10, minute=35):
+        now = bot.datetime(2026, 12, 31, hour, minute, tzinfo=bot.MSK)
+        clock = self.enterContext(patch.object(bot, "datetime"))
+        clock.now.return_value = now
+        card = {"file_name": "0_durak.jpg", "text": "Карта", "card_title": "Шут"}
+        self.enterContext(patch.object(bot, "load_card_of_the_day", return_value=card))
+        return clock
+
+    async def test_card_race_and_manual(self):
+        self.morning()
+        await bot.asyncio.gather(bot.card_tick(self.ctx), bot.card_tick(self.ctx),
+                                 bot.publish_manual_card(self.msg, self.ctx))
+        await bot.card_tick(self.ctx)
+        self.ctx.bot.send_photo.assert_awaited_once()
+        self.assertEqual(self.rows[1][3], "posted")
+
+    async def test_uncertain_timeout_and_one_alert(self):
+        self.morning()
+        self.ctx.bot.send_photo.side_effect = bot.TimedOut()
+        await bot.card_tick(self.ctx)
+        await bot.card_tick(self.ctx)
+        await bot.publish_manual_card(self.msg, self.ctx)
+        self.ctx.bot.send_photo.assert_awaited_once()
+        self.ctx.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.rows[1][3], "uncertain")
+
+    async def test_recover_sheet_and_explicit_rejection(self):
+        self.morning(7, 5)
+        bot.STATE.settings.get_all_values.side_effect = [OSError(), [], [], [], []]
+        self.ctx.bot.send_photo.side_effect = [bot.BadRequest("bad image"), None]
+        for _ in range(3):
+            await bot.card_tick(self.ctx)
+        self.assertEqual([r[3] for r in self.rows[1:]], ["retry", "posted"])
+        self.ctx.bot.send_message.assert_not_awaited()
+
+    async def test_noon_and_early(self):
+        clock = self.morning(7, 4)
+        await bot.card_tick(self.ctx)
+        clock.now.return_value = clock.now.return_value.replace(hour=12, minute=0)
+        await bot.card_tick(self.ctx)
+        self.ctx.bot.send_photo.assert_not_awaited()
+        bot.STATE.jobs.append_row.assert_not_called()
+
+    async def test_flood_wait_respected(self):
+        self.morning()
+        self.ctx.bot.send_photo.side_effect = bot.RetryAfter(600)
+        await bot.card_tick(self.ctx)
+        await bot.card_tick(self.ctx)
+        self.ctx.bot.send_photo.assert_awaited_once()
+
+    async def test_manual_mode_disables_auto(self):
+        self.morning()
+        bot.STATE.settings.get_all_values.return_value = [["card_mode", "manual"]]
+        await bot.card_tick(self.ctx)
+        self.ctx.bot.send_photo.assert_not_awaited()
+        self.ctx.bot.send_message.assert_not_awaited()
+
+    async def test_manual_wins(self):
+        self.morning()
+        await bot.publish_manual_card(self.msg, self.ctx)
+        await bot.card_tick(self.ctx)
+        self.ctx.bot.send_photo.assert_awaited_once()
+
     async def test_reservation(self):
-        state = bot.State()
-        state.jobs = Mock()
-        tabs = [["job","date_msk","started","status"]]
-        def append(row, **kwargs):
-            tabs.append(row)
-            return {"updates":{"updatedRange":f"bot_jobs!A{len(tabs)}:D{len(tabs)}"}}
-        state.jobs.append_row.side_effect = append
-        state.jobs.get_all_values.return_value = tabs
-        self.ctx.job = SimpleNamespace(name="card_of_day", data=("card_of_day", AsyncMock(return_value=True)))
-        with patch.object(bot, "STATE", state):
-            await bot.scheduled(self.ctx)
-            await bot.scheduled(self.ctx)
+        self.ctx.job = SimpleNamespace(data=("nurture", AsyncMock(return_value="finished")))
+        await bot.scheduled(self.ctx)
+        await bot.scheduled(self.ctx)
         self.ctx.job.data[1].assert_awaited_once()
-        state.jobs.update.assert_called_once_with(range_name="D2", values=[["posted"]], raw=True)
+        self.assertEqual(self.rows[1][3], "finished")
 
     async def test_retry(self):
         self.ctx.bot.send_message.side_effect = [bot.RetryAfter(3), None]

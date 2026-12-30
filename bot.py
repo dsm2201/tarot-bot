@@ -10,7 +10,7 @@ from urllib.parse import urlparse, parse_qs
 import json
 from datetime import datetime, UTC, timedelta, time as dt_time
 from collections import defaultdict
-from telegram.error import TimedOut, RetryAfter
+from telegram.error import TimedOut, RetryAfter, BadRequest, Forbidden
 
 from telegram import (
     Update,
@@ -345,7 +345,7 @@ def log_card_of_day_publish(card_name: str, mode: str = "auto"):
         GS_ACTIONS_WS.append_row(row, value_input_option="RAW")
         ACTIONS_CACHE["timestamp"] = 0
     except Exception as e:
-        print(f">>> log_card_of_day_publish error: {e}")
+        print("Card audit error", type(e).__name__)
 
 def get_card_of_day_stats(days: int = 7) -> str:
     """Статистика по карте дня за последние N дней."""
@@ -643,6 +643,9 @@ async def send_random_dice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def load_card_of_the_day() -> dict | None:
     """Загружаем случайную карту дня из Google Sheets."""
+    global GS_CARD_OF_DAY_WS
+    if GS_CARD_OF_DAY_WS is None and GS_SHEET is not None:
+        GS_CARD_OF_DAY_WS = GS_SHEET.worksheet(CARD_OF_DAY_SHEET_NAME)
     if GS_CARD_OF_DAY_WS is None:
         return None
     try:
@@ -666,7 +669,7 @@ def load_card_of_the_day() -> dict | None:
         selected = random.choices(records, weights=weights, k=1)[0]
         return selected
     except Exception as e:
-        print(f">>> load_card_of_the_day error: {e}")
+        print("Card read error", type(e).__name__)
         return None
 
 # --- НОВАЯ ФУНКЦИЯ ДЛЯ РАССЫЛКИ ---
@@ -973,27 +976,35 @@ def photo_source(folder, filename):
     return None
 
 
-async def send_card_of_the_day_to_channel(context: ContextTypes.DEFAULT_TYPE, *, manual=False):
-    """Отправляет карту дня в канал если карта дня включена."""
-    # Проверяем статус
-    if not manual and not CARD_OF_DAY_STATUS.get("enabled", True):
-        print(">>> Карта дня отключена (ручной режим)")
-        return
-    
+def card_window(now):
+    return (7, 5) <= (now.hour, now.minute) < (12, 0)
+
+
+def card_preflight(day, manual):
+    if not manual and not STATE.card_enabled():
+        return "disabled"
+    return STATE.card_status(day)[1]
+
+
+async def send_card_of_the_day_to_channel(context, *, manual=False):
+    now = datetime.now(MSK)
+    day = now.date().isoformat()
+    if not manual and not card_window(now):
+        return "outside"
+    status = await sheets(card_preflight, day, manual)
+    if status:
+        return status
     card_data = await sheets(load_card_of_the_day)
-    if card_data is None:
-        print(">>> send_card_of_the_day_to_channel: нет данных")
-        return
-    
+    if not card_data:
+        return "retry"
     file_name = card_data.get("file_name", "").strip()
     card_title = card_data.get("card_title", "").strip()
     text = card_data.get("text", "").strip()
 
     # Генерируем заголовок с датой и днём
     if not file_name or not text:
-        return False
-    now = datetime.now(UTC)
-    
+        return "retry"
+
     months_ru = {
         1: "января", 2: "февраля", 3: "марта", 4: "апреля",
         5: "мая", 6: "июня", 7: "июля", 8: "августа",
@@ -1014,21 +1025,92 @@ async def send_card_of_the_day_to_channel(context: ContextTypes.DEFAULT_TYPE, *,
     photo = photo_source(CARD_OF_DAY_DIR, file_name)
     if not photo:
         print("Карта дня: изображение не найдено")
-        return False
+        return "retry"
+    current = datetime.now(MSK)
+    if current.date() != now.date() or (not manual and not card_window(current)):
+        return "outside"
+    if not manual and not await sheets(STATE.card_enabled):
+        return "disabled"
+    row = await sheets(STATE.reserve_card, day)
+    if row is None:
+        return "reserved"
     try:
         await context.bot.send_photo(chat_id=CHANNEL_USERNAME, photo=photo,
-                                     caption=text, parse_mode=ParseMode.HTML)
+                                     caption=text, parse_mode=ParseMode.HTML,
+                                     read_timeout=35, write_timeout=35)
+    except (BadRequest, Forbidden, RetryAfter) as exc:
+        # Telegram explicitly rejected this request.
+        print("Card rejected", type(exc).__name__, flush=True)
+        failure = "retry"
+        if isinstance(exc, RetryAfter):
+            failure = f"wait:{int(datetime.now(MSK).timestamp()) + exc.retry_after + 1}"
+        await sheets(STATE.finish, row, failure)
+        return "retry"
     except Exception as exc:
-        print("Ошибка публикации карты дня:", type(exc).__name__)
-        return False
+        print("Card delivery uncertain", type(exc).__name__, flush=True)
+        await sheets(STATE.finish, row, "uncertain")
+        return "uncertain"
+    await sheets(STATE.finish, row, "posted")
     await sheets(log_card_of_day_publish, card_title, "manual" if manual else "auto")
-    return True
+    return "sent"
+
+
+async def card_tick(context):
+    now = datetime.now(MSK)
+    day = now.date().isoformat()
+    if not card_window(now) or context.bot_data.get("confirmed_card") == day:
+        return
+    try:
+        status = await send_card_of_the_day_to_channel(context)
+    except Exception as exc:
+        status = type(exc).__name__
+    if status in ("sent", "posted"):
+        context.bot_data["confirmed_card"] = day
+        return
+    if status in ("disabled", "outside"):
+        return
+    print("Card check", status, flush=True)
+    if (now.hour, now.minute) < (7, 12):
+        return
+    await card_alert(context, now)
+
+
+async def card_alert(context, now):
+    day = now.date().isoformat()
+    if not ADMIN_IDS:
+        return
+    try:
+        if not await sheets(STATE.claim, "card_alert", day):
+            return
+    except Exception:
+        # No shared ledger. Limit emergency alerts to one per running bot.
+        if not hasattr(context, "bot_data"):
+            if not context.local_alert(day):
+                return
+        elif context.bot_data.get("card_alert") == day:
+            return
+        else:
+            context.bot_data["card_alert"] = day
+    for uid in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=uid, text="⚠️ Нет подтверждения публикации карты дня. "
+                "Проверьте канал и журнал bot_jobs перед ручной отправкой.")
+        except Exception as exc:
+            print("Card alert error", type(exc).__name__, flush=True)
 
 
 async def publish_manual_card(message, context):
-    sent = await send_card_of_the_day_to_channel(context, manual=True)
-    await message.reply_text("Карта опубликована в канале." if sent else
-                             "Не удалось подтвердить публикацию. Проверьте канал и лист card_of_day.")
+    try:
+        status = await send_card_of_the_day_to_channel(context, manual=True)
+    except Exception as exc:
+        print("Manual card error", type(exc).__name__, flush=True)
+        status = "unknown"
+    await message.reply_text({
+        "sent": "Карта опубликована в канале.",
+        "posted": "Сегодня карта уже опубликована.",
+        "retry": "Отправка не состоялась. Повторите попытку позже.",
+    }.get(status, "Публикация не подтверждена. Проверьте канал и журнал bot_jobs."))
 
 async def test_day_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Ручной запуск карты дня только для админа."""
@@ -2246,8 +2328,6 @@ async def scheduled(context):
     except Exception as exc:
         await sheets(STATE.finish, row, "error:" + type(exc).__name__)
         raise
-    if name == "card_of_day":
-        result = "posted" if result else ("manual" if not CARD_OF_DAY_STATUS.get("enabled", True) else "failed")
     await sheets(STATE.finish, row, result or "finished")
 
 
@@ -2301,8 +2381,11 @@ def main():
         interval=1800,
         first=300,
     )
+    job_queue.run_daily(card_tick, time=dt_time(4, 5, tzinfo=UTC), name="card_of_day",
+                        job_kwargs={"misfire_grace_time": 120})
+    job_queue.run_repeating(card_tick, interval=180, first=5, name="card_recovery")
+    print("Card recovery ready", flush=True)
     for name, hour, minute, callback in (
-        ("card_of_day", 7, 5, send_card_of_the_day_to_channel),
         ("daily_reminder", 7, 6, daily_reminder_job),
         ("nurture", 7, 10, nurture_job),
         ("series", 7, 9, series_job),

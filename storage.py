@@ -59,6 +59,32 @@ class State:
             self.rows[key] = self.appended(result)
         self.data[key] = value
 
+    def card_enabled(self):
+        modes = [row[1] for row in self.settings.get_all_values()
+                 if len(row) > 1 and row[0] == "card_mode"]
+        return not modes or modes[-1] == "auto"
+
+    def card_status(self, day):
+        for index, row in enumerate(self.jobs.get_all_values(), 1):
+            if row[:2] == ["card_of_day", day]:
+                status = row[3] if len(row) > 3 else "reserved"
+                if status.startswith("wait:") and datetime.now(MSK).timestamp() >= int(status[5:]):
+                    continue
+                if status not in ("retry", "duplicate"):
+                    return index, status
+        return None, None
+
+    def reserve_card(self, day):
+        # Append is the arbitration point for overlapping workers. Never
+        # expire uncertain sends, even if a process died before recording success.
+        index = self.appended(self.jobs.append_row(
+            ["card_of_day", day, datetime.now(MSK).isoformat(), "reserved"],
+            value_input_option="RAW"))
+        if self.card_status(day)[0] == index:
+            return index
+        self.finish(index, "duplicate")
+        return None
+
     def claim(self, name, today):
         # The earliest appended row wins even if old/new Render instances overlap.
         def first():
