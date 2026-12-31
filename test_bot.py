@@ -16,7 +16,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         state.jobs.get_all_values.return_value = self.rows
 
         def append(row, **kwargs):
-            self.rows.append(row)
+            # gspread get_all_values() returns formatted strings even for numeric cells.
+            self.rows.append([str(cell) for cell in row])
             return {"updates": {"updatedRange": f"bot_jobs!A{len(self.rows)}:D{len(self.rows)}"}}
 
         def update(range_name, values, **kwargs):
@@ -275,9 +276,39 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         now = bot.datetime(2026, 12, 31, hour, minute, tzinfo=bot.MSK)
         clock = self.enterContext(patch.object(bot, "datetime"))
         clock.now.return_value = now
+        self.enterContext(patch("storage.datetime", clock))
         card = {"file_name": "0_durak.jpg", "text": "Карта", "card_title": "Шут"}
         self.enterContext(patch.object(bot, "load_card_of_the_day", return_value=card))
         return clock
+
+    async def test_card_date_roundtrip_after_legacy_duplicate(self):
+        self.morning(7, 5)
+        self.rows.append(["card_of_day", "31", "2026-12-31T07:05:01+03:00", "duplicate"])
+        await bot.card_tick(self.ctx)
+        self.assertEqual(self.rows[-1][:2], ["card_of_day", "2026-12-31"])
+        self.assertEqual(self.rows[-1][3], "posted")
+        self.assertTrue(self.ctx.bot.send_photo.call_args.kwargs["caption"].startswith("31 декабря 🔔 "))
+        # A fresh worker has no cached delivery state. It must see the same post.
+        self.ctx.bot_data.clear()
+        await bot.card_tick(self.ctx)
+        await self.click("st:test_card")
+        self.ctx.bot.send_photo.assert_awaited_once()
+        self.assertEqual(len(self.rows), 3)
+        self.assertIn("уже опубликована", self.msg.reply_text.call_args.args[0])
+
+    async def test_card_reservation_in_different_months(self):
+        clock = self.morning(7, 5)
+        await bot.publish_manual_card(self.msg, self.ctx)
+        clock.now.return_value = clock.now.return_value.replace(year=2027, month=1)
+        await bot.card_tick(self.ctx)
+        self.assertEqual([r[1] for r in self.rows[1:]], ["2026-12-31", "2027-01-31"])
+        self.assertEqual(self.ctx.bot.send_photo.await_count, 2)
+
+    def test_incomplete_card_date_cannot_be_reserved(self):
+        for day in (31, "31", "2026-02-31"):
+            with self.subTest(day=day), self.assertRaises(ValueError):
+                bot.STATE.reserve_card(day)
+        bot.STATE.jobs.append_row.assert_not_called()
 
     async def test_card_race_and_manual(self):
         self.morning()
@@ -315,11 +346,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         bot.STATE.jobs.append_row.assert_not_called()
 
     async def test_flood_wait_respected(self):
-        self.morning()
-        self.ctx.bot.send_photo.side_effect = bot.RetryAfter(600)
+        clock = self.morning()
+        self.ctx.bot.send_photo.side_effect = [bot.RetryAfter(600), None]
         await bot.card_tick(self.ctx)
         await bot.card_tick(self.ctx)
         self.ctx.bot.send_photo.assert_awaited_once()
+        clock.now.return_value += bot.timedelta(seconds=601)
+        await bot.card_tick(self.ctx)
+        self.assertEqual(self.ctx.bot.send_photo.await_count, 2)
+        self.assertEqual(self.rows[-1][3], "posted")
 
     async def test_manual_mode_disables_auto(self):
         self.morning()

@@ -988,10 +988,10 @@ def card_preflight(day, manual):
 
 async def send_card_of_the_day_to_channel(context, *, manual=False):
     now = datetime.now(MSK)
-    day = now.date().isoformat()
+    date_key = now.date().isoformat()
     if not manual and not card_window(now):
         return "outside"
-    status = await sheets(card_preflight, day, manual)
+    status = await sheets(card_preflight, date_key, manual)
     if status:
         return status
     card_data = await sheets(load_card_of_the_day)
@@ -1011,7 +1011,6 @@ async def send_card_of_the_day_to_channel(context, *, manual=False):
         9: "сентября", 10: "октября", 11: "ноября", 12: "декабря"
     }
     
-    day = now.day
     month = months_ru[now.month]
     days_ru = {
         0: "Понедельник", 1: "Вторник", 2: "Среда", 3: "Четверг",
@@ -1019,7 +1018,7 @@ async def send_card_of_the_day_to_channel(context, *, manual=False):
     }
     weekday = days_ru[now.weekday()]
     
-    header = f"{day} {month} 🔔 {weekday}\n\n"
+    header = f"{now.day} {month} 🔔 {weekday}\n\n"
     text = header + text
     
     photo = photo_source(CARD_OF_DAY_DIR, file_name)
@@ -1031,7 +1030,7 @@ async def send_card_of_the_day_to_channel(context, *, manual=False):
         return "outside"
     if not manual and not await sheets(STATE.card_enabled):
         return "disabled"
-    row = await sheets(STATE.reserve_card, day)
+    row = await sheets(STATE.reserve_card, date_key)
     if row is None:
         return "reserved"
     try:
@@ -1109,6 +1108,8 @@ async def publish_manual_card(message, context):
     await message.reply_text({
         "sent": "Карта опубликована в канале.",
         "posted": "Сегодня карта уже опубликована.",
+        "reserved": "Уже есть попытка публикации за сегодня. Проверьте канал. Повтор пока заблокирован.",
+        "uncertain": "Telegram не подтвердил отправку. Проверьте канал. Повтор заблокирован во избежание дубля.",
         "retry": "Отправка не состоялась. Повторите попытку позже.",
     }.get(status, "Публикация не подтверждена. Проверьте канал и журнал bot_jobs."))
 

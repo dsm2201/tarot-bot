@@ -2,7 +2,7 @@
 import asyncio
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from functools import partial
 
 import gspread
@@ -74,7 +74,10 @@ class State:
                     return index, status
         return None, None
 
-    def reserve_card(self, day):
+    def reserve_card(self, day: str):
+        # The key must round-trip through Sheets as a full Moscow calendar date.
+        if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+            raise ValueError("Expected YYYY-MM-DD for card reservation")
         # Append is the arbitration point for overlapping workers. Never
         # expire uncertain sends, even if a process died before recording success.
         index = self.appended(self.jobs.append_row(
