@@ -2221,17 +2221,93 @@ async def debug_notify(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ===== автоворонка nurture (sub / unsub) =====
 
 
+def qr_cycles(users, now):
+    """First scan starts a 14-day cycle. Later scans in it only change the card."""
+    visits = defaultdict(list)
+    for row in users:
+        uid = row.get("user_id", "")
+        card = row.get("card_key", "")
+        stamp = parse_iso(row.get("date_iso", ""))
+        if uid.isascii() and uid.isdigit() and int(uid) > 0 and card in CARDS and stamp and stamp <= now:
+            visits[uid].append((stamp.astimezone(MSK), card))
+
+    cycles = {}
+    for uid, scans in visits.items():
+        scans.sort(key=lambda pair: pair[0])
+        start = scans[0][0].date()
+        for stamp, _ in scans:
+            if (stamp.date() - start).days > 14:
+                start = stamp.date()
+        cycles[uid] = (start, scans[-1][1])
+    return cycles
+
+
+def qr_allowed(uid):
+    if not receives(uid) or STATE.data.get(f"lead:{uid}"):
+        return False
+    enrollment = funnel.enrolled(STATE, uid)
+    if not SERIES:
+        # Keep the existing fallback audience if the series failed to load.
+        return not enrollment
+    # Opting into the limited series alone does not opt into QR follow-ups.
+    return enrollment != "stopped" and STATE.data.get(f"mail:{uid}") == "on"
+
+
+async def qr_membership(context, uid):
+    member = await context.bot.get_chat_member(chat_id=CHANNEL_USERNAME, user_id=int(uid))
+    subscribed = member.status in ("creator", "administrator", "member") or bool(
+        getattr(member, "is_member", False))
+    return "sub" if subscribed else "unsub"
+
+
+async def qr_segment(context, uid, today):
+    # All three recovery jobs may start together after a late boot.
+    lock = context.bot_data.setdefault("qr_segment_lock", asyncio.Lock())
+    async with lock:
+        key = f"qr_segment:{uid}"
+        date_key, _, segment = STATE.data.get(key, "").partition(":")
+        if date_key == today and segment in ("sub", "unsub", "unknown"):
+            return segment
+        try:
+            segment = await qr_membership(context, uid)
+        except Exception as exc:
+            print("QR membership check:", type(exc).__name__)
+            segment = "unknown"
+        await sheets(STATE.put, key, f"{today}:{segment}")
+        return segment
+
+
+async def qr_plans(context, cycles, now):
+    """Use one membership snapshot for the three morning jobs, including after a restart."""
+    plans = {}
+    today = now.date().isoformat()
+    for uid, (start, card) in cycles.items():
+        age = (now.date() - start).days
+        step = f"day_{age}"
+        if not qr_allowed(uid) or not any(step in templates.get(card, {})
+                                          for templates in (NURTURE_SUB, NURTURE_UNSUB)):
+            continue
+        try:
+            segment = await qr_segment(context, uid, today)
+        except Exception as exc:
+            # No durable decision. Do not select either message for this user.
+            print("QR segment storage:", type(exc).__name__)
+            plans[uid] = None
+            continue
+        if segment == "unknown":
+            continue
+        templates = NURTURE_SUB if segment == "sub" else NURTURE_UNSUB
+        template = templates.get(card, {}).get(step)
+        if template:
+            plans[uid] = (age, card, segment, template)
+    return plans
+
+
 async def nurture_job(context: ContextTypes.DEFAULT_TYPE):
     users = await sheets(load_users)
-    if not users:
+    if not users or GS_NURTURE_WS is None:
         return
-
-    now = datetime.now(UTC)
-    bot = context.bot
-    channel_id = CHANNEL_USERNAME
-
-    if GS_NURTURE_WS is None:
-        return
+    now = datetime.now(MSK)
     try:
         header, *rows = await sheets(GS_NURTURE_WS.get_all_values)
         fields = {"user_id", "card_key", "segment", "day_num", "sent_at", "status",
@@ -2244,46 +2320,49 @@ async def nurture_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         print("Ошибка чтения истории nurture:", type(exc).__name__)
         return
-    delivered = {(r.get("user_id"), r.get("day_num")) for r in history if r.get("status") == "ok"}
-    by_user = {}
-    for row in users:
-        uid = row["user_id"]
-        dt = parse_iso(row["date_iso"])
-        if not uid or not dt or row["card_key"] not in CARD_KEYS:
-            continue
-        first, last, key = by_user.get(uid, (dt, dt, row["card_key"]))
-        by_user[uid] = (min(first, dt), max(last, dt), row["card_key"] if dt >= last else key)
 
-    statuses = {}
-    for uid, (first_dt, _, card_key) in by_user.items():
-        if funnel.enrolled(STATE, uid) or STATE.data.get(f"lead:{uid}") or not receives(uid):
+    cycles = qr_cycles(users, now)
+    routes = await qr_plans(context, cycles, now)
+    plans = {uid: plan for uid, plan in routes.items() if plan is not None}
+    delivered = set()
+    follow_up = set()
+    for entry in history:
+        uid = entry.get("user_id")
+        if entry.get("status") != "ok" or uid not in cycles:
             continue
-        days = (now.date() - first_dt.date()).days
+        sent = parse_iso(entry.get("sent_at", ""))
+        if not sent or sent.astimezone(MSK).date() >= cycles[uid][0]:
+            delivered.add((uid, entry.get("day_num")))
+        if sent and not entry.get("subscribed_after") and now - sent >= timedelta(days=1):
+            follow_up.add(uid)
+
+    statuses = {uid: plan[2] for uid, plan in plans.items()}
+    for uid in follow_up:
+        if not qr_allowed(uid):
+            continue
         try:
-            cm = await bot.get_chat_member(chat_id=channel_id, user_id=int(uid))
-            is_sub = cm.status in ("creator", "administrator", "member")
-            statuses[uid] = "sub" if is_sub else "unsub"
-        except Exception as e:
-            print(f"nurture get_chat_member error for {uid}: {e}")
-            continue
+            statuses[uid] = await qr_membership(context, uid)
+        except Exception as exc:
+            print("QR follow-up:", type(exc).__name__)
 
+    sent_count = failed = 0
+    for uid, (days, card_key, segment, template) in plans.items():
         if (uid, str(days)) in delivered:
             continue
-        segment = "sub" if is_sub else "unsub"
-        templates = NURTURE_SUB if is_sub else NURTURE_UNSUB
-        template = templates.get(card_key, {}).get(f"day_{days}")
-        if not template:
-            continue
         try:
-            if not await deliver(bot, int(uid), template.format(channel=CHANNEL_USERNAME)):
+            if not await deliver(context.bot, int(uid), template.format(channel=CHANNEL_USERNAME),
+                                 guard=lambda uid=uid: qr_allowed(uid)):
                 continue
         except Exception as exc:
+            failed += 1
             await sheets(log_nurture_to_sheet, int(uid), card_key, segment, days, "error", type(exc).__name__)
         else:
+            sent_count += 1
             await sheets(log_nurture_to_sheet, int(uid), card_key, segment, days, "ok")
 
     await sheets(update_subscription_flags, statuses)
     await sheets(update_nurture_subscribed_after, history, statuses, now)
+    return f"sent={sent_count}, failed={failed}"
 
 
 async def daily_reminder_job(context: ContextTypes.DEFAULT_TYPE):
@@ -2305,9 +2384,11 @@ async def daily_reminder_job(context: ContextTypes.DEFAULT_TYPE):
         "просто напиши «РАСКЛАД» в ответ на сообщение бота."
     )
 
+    now = datetime.now(MSK)
+    plans = await qr_plans(context, qr_cycles(users, now), now)
     sent = failed = 0
     for uid in unique_ids:
-        if funnel.active(STATE, uid, datetime.now(MSK)):
+        if str(uid) in plans or funnel.active(STATE, uid, now):
             continue
         try:
             sent += int(await deliver(bot, uid, text))
@@ -2335,7 +2416,13 @@ async def scheduled(context):
 async def series_job(context):
     if not SERIES:
         return "unavailable"
-    return await funnel.run(context, STATE, SERIES, GS_ACTIONS_WS, CHANNEL_USERNAME, CHANNEL_LINK, deliver)
+    now = datetime.now(MSK)
+    users = await sheets(load_users)
+    if not users:
+        return "users unavailable"
+    plans = await qr_plans(context, qr_cycles(users, now), now)
+    return await funnel.run(context, STATE, SERIES, GS_ACTIONS_WS, CHANNEL_USERNAME, CHANNEL_LINK,
+                            deliver, skip_today=plans.keys())
 
 
 def main():

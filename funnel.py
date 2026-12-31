@@ -119,7 +119,7 @@ def keyboard(day, step, channel):
     return Keyboard([[cta], [Button("Остановить серию", callback_data="series:stop")]])
 
 
-async def run(ctx, state, tabs, actions, channel, link, deliver):
+async def run(ctx, state, tabs, actions, channel, link, deliver, *, skip_today=()):
     rules, journal = tabs
     steps = parse(await sheets(rules.get_all_values))
     version = revision(steps)
@@ -127,7 +127,7 @@ async def run(ctx, state, tabs, actions, channel, link, deliver):
         return "paused"
     now = datetime.now(MSK)
     candidates = {uid: since(start) for uid, start in members(state).items()
-                  if active(state, uid, now) and state.data.get(f"mail:{uid}") != "off"}
+                  if uid not in skip_today and active(state, uid, now) and state.data.get(f"mail:{uid}") != "off"}
     if not candidates:
         return "empty"
     requests = await sheets(leads, state)
