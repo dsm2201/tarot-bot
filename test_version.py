@@ -26,6 +26,14 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.get.call_args.args[0],
                          "https://api.github.com/repos/dsm2201/tarot-bot/git/ref/heads/main")
 
+    async def test_explicit_refresh_has_a_fresh_url(self):
+        self.github(self.sha)
+        with patch.object(version, "time", side_effect=[1000.25, 1002.53]):
+            await version.report()
+            await version.report()
+        self.assertEqual([call.kwargs["params"] for call in self.get.call_args_list],
+                         [{"check": 1000}, {"check": 1002}])
+
     async def test_distinct_full_hashes(self):
         for other in ("b" * 40, self.sha[:-1] + "1"):
             self.github(other)

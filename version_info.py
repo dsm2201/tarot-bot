@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime
 import os
 import re
+from time import time
 
 import httpx
 
@@ -31,7 +32,8 @@ async def _github_main():
     headers = {"Accept": "application/vnd.github+json", "Cache-Control": "no-cache",
                "User-Agent": "TatiTaroBot"}
     async with httpx.AsyncClient(timeout=3) as client:
-        response = await client.get(url, headers=headers)
+        # A shared cache can serve the previous main for 60 s even with no-cache.
+        response = await client.get(url, headers=headers, params={"check": int(time())})
         response.raise_for_status()
         ref = response.json()
     if not isinstance(ref, dict) or ref.get("ref") != "refs/heads/main":
