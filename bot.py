@@ -1,6 +1,7 @@
 import os
 import asyncio
 import funnel
+import version_info
 import hashlib
 from storage import MSK, State, sheets
 import random
@@ -96,6 +97,7 @@ def get_admin_keyboard():
         [InlineKeyboardButton("🔄 Обновить попытки", callback_data="st:reset_attempts")],
         [InlineKeyboardButton("🌿 Воронка от Тати", callback_data="st:series")],
         [InlineKeyboardButton("📤 Авторассылка →", callback_data="st:auto_nurture_menu")], # <-- НОВАЯ КНОПКА
+        [InlineKeyboardButton("🔎 Версия бота", callback_data="st:version")],
     ])
 
 def init_gs_client():
@@ -1271,6 +1273,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_id not in ADMIN_IDS or update.effective_chat.type != "private":
             await query.answer("Только для администратора", show_alert=True)
             return
+        if data in ("st:version", "st:version:refresh"):
+            await query.answer()
+            await show_version(query.message, refresh=query if data == "st:version:refresh" else None)
+            return
         if not data.startswith("st:broadcast_start"):
             context.user_data.pop("mail_editor", None)
     await query.answer()
@@ -1385,8 +1391,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         
     elif data == "st:menu":
-        await query.message.reply_text("⚙️ Админ-панель:",
-                                    reply_markup=get_admin_keyboard())
+        await query.message.reply_text(version_info.admin_title(), reply_markup=get_admin_keyboard())
 
     elif data == "st:reload_packs":
         await reload_packs(update, context)
@@ -1570,7 +1575,30 @@ async def admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     context.user_data.pop("request", None)
-    await update.message.reply_text("⚙️ Админ-панель:", reply_markup=get_admin_keyboard())
+    await update.message.reply_text(version_info.admin_title(), reply_markup=get_admin_keyboard())
+
+
+async def version_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type == "private" and update.effective_user.id in ADMIN_IDS:
+        await show_version(update.message)
+
+
+async def show_version(message, refresh=None):
+    text = await version_info.report()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Проверить ещё раз", callback_data="st:version:refresh")],
+        [InlineKeyboardButton("История на GitHub", url=f"https://github.com/{version_info.REPO}/commits/main")],
+        [InlineKeyboardButton("⬅️ В админку", callback_data="st:menu")],
+    ])
+    if refresh is None:
+        await message.reply_text(text, reply_markup=keyboard)
+        return
+    try:
+        await refresh.edit_message_text(text, reply_markup=keyboard)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
 
 async def send_report(query, text):
     """Делим отчёт между строками, сохраняя экранирование Markdown."""
@@ -2425,6 +2453,14 @@ async def series_job(context):
                             deliver, skip_today=plans.keys())
 
 
+async def record_render_start(context):
+    """Last observed startup only. Admin replies always use this process's SHA."""
+    try:
+        await sheets(STATE.put, "render_last_started_sha", version_info.RUNNING_SHA)
+    except Exception as exc:
+        print("Render start marker unavailable:", type(exc).__name__, flush=True)
+
+
 def main():
     global SERIES
     if not BOT_TOKEN:
@@ -2450,6 +2486,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_menu))
+    app.add_handler(CommandHandler("version", version_command))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("test_day_card", test_day_card))
     app.add_handler(CommandHandler("debug_notify", debug_notify))
@@ -2464,6 +2501,9 @@ def main():
         raise RuntimeError("BASE_URL не задан")
 
     job_queue = app.job_queue
+    if (version_info.RUNNING_SHA and STATE.settings is not None
+            and STATE.data.get("render_last_started_sha") != version_info.RUNNING_SHA):
+        job_queue.run_once(record_render_start, when=20, name="render_start")
     job_queue.run_repeating(
         notify_admins,
         interval=1800,

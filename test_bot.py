@@ -223,15 +223,67 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.photo_source(bot.CARD_OF_DAY_DIR, file.name.lower()), file)
             self.assertTrue(file.read_bytes().startswith(b"\xff\xd8"))
 
-    def test_real_job_configuration(self):
+    def build_app(self):
         with patch.object(bot, "BOT_TOKEN", "1234:test"), patch.object(bot.Application, "run_webhook", autospec=True) as run, \
                 patch.object(bot, "init_gs_client"), patch.object(bot, "load_packs_from_sheets"), \
                 patch.dict(bot.os.environ, BASE_URL="https://example.org"):
             bot.main()
-        jobs = run.call_args.args[0].job_queue.jobs()
+        return run.call_args.args[0]
+
+    def test_real_job_configuration(self):
+        with patch.object(bot.version_info, "RUNNING_SHA", None):
+            app = self.build_app()
+        self.assertIn(bot.version_command, [handler.callback for handler in app.handlers[0]])
+        jobs = app.job_queue.jobs()
         self.assertEqual(len([j for j in jobs if not j.name.startswith("recover_")]), 7)
         self.assertEqual({j.name for j in jobs if j.callback == bot.card_tick},
                          {"card_of_day", "card_recovery"})
+
+    async def test_render_start_marker_only_for_new_revision(self):
+        key = "render_last_started_sha"
+        sha = "9" * 40
+        with patch.object(bot.version_info, "RUNNING_SHA", sha):
+            jobs = self.build_app().job_queue.get_jobs_by_name("render_start")
+            self.assertEqual(len(jobs), 1)
+            await jobs[0].callback(self.ctx)
+            bot.STATE.put.assert_called_once_with(key, sha)
+            self.assertFalse(self.build_app().job_queue.get_jobs_by_name("render_start"))
+            bot.STATE.put.side_effect = TimeoutError()
+            await bot.record_render_start(self.ctx)
+
+    async def test_admin_version_no_network_until_requested(self):
+        with patch.object(bot.version_info, "RUNNING_SHA", "a" * 40), patch.object(
+                bot.version_info, "_github_main", return_value="b" * 40) as lookup:
+            await bot.admin_menu(self.u, self.ctx)
+            await self.click("st:menu")
+            lookup.assert_not_awaited()
+            for call in self.msg.reply_text.call_args_list:
+                self.assertIn("aaaaaaa", call.args[0])
+                buttons = call.kwargs["reply_markup"].inline_keyboard
+                self.assertIn("st:version", [b.callback_data for row in buttons for b in row])
+            self.ctx.user_data["mail_editor"] = "draft"
+            await bot.version_command(self.u, self.ctx)
+            self.assertIn("🟠", self.msg.reply_text.call_args.args[0])
+            await self.click("st:version")
+            self.assertIn("bbbbbbb", self.msg.reply_text.call_args.args[0])
+            lookup.return_value = "a" * 40
+            await self.click("st:version:refresh")
+            self.assertIn("✅", self.q.edit_message_text.call_args.args[0])
+            self.q.edit_message_text.side_effect = bot.BadRequest("Message is not modified")
+            await self.click("st:version:refresh")
+            self.assertEqual(self.ctx.user_data["mail_editor"], "draft")
+            bot.STATE.put.assert_not_called()
+
+    async def test_version_private_admin_only(self):
+        with patch.object(bot.version_info, "report") as report:
+            for uid, chat_type in [(17, "private"), (42, "group"), (42, "supergroup")]:
+                self.user.id, self.chat.type = uid, chat_type
+                await bot.version_command(self.u, self.ctx)
+                await self.click("st:version")
+                await self.click("st:version:refresh")
+            report.assert_not_awaited()
+            self.msg.reply_text.assert_not_awaited()
+            self.q.edit_message_text.assert_not_awaited()
 
     async def test_auto_not_approved(self):
         self.sheet.row_values.return_value = [""] * 7 + ["Текст", "7"]
