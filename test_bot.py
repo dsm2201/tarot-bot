@@ -245,15 +245,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot.version_info, "RUNNING_SHA", sha):
             jobs = self.build_app().job_queue.get_jobs_by_name("render_start")
             self.assertEqual(len(jobs), 1)
-            await jobs[0].callback(self.ctx)
-            bot.STATE.put.assert_called_once_with(key, sha)
+            with patch.object(bot.version_info, "lookup", return_value=(sha, "probe result")) as check:
+                await jobs[0].callback(self.ctx)
+                check.assert_awaited_once_with(probe=True)
+            self.assertEqual(bot.STATE.data[key], sha)
+            self.assertIn(f"{sha} / probe result", bot.STATE.data["render_version_check"])
             self.assertFalse(self.build_app().job_queue.get_jobs_by_name("render_start"))
             bot.STATE.put.side_effect = TimeoutError()
             await bot.record_render_start(self.ctx)
 
     async def test_admin_version_no_network_until_requested(self):
         with patch.object(bot.version_info, "RUNNING_SHA", "a" * 40), patch.object(
-                bot.version_info, "_github_main", return_value="b" * 40) as lookup:
+                bot.version_info, "lookup", return_value=("b" * 40, "")) as lookup:
             await bot.admin_menu(self.u, self.ctx)
             await self.click("st:menu")
             lookup.assert_not_awaited()
@@ -266,7 +269,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("🟠", self.msg.reply_text.call_args.args[0])
             await self.click("st:version")
             self.assertIn("bbbbbbb", self.msg.reply_text.call_args.args[0])
-            lookup.return_value = "a" * 40
+            lookup.return_value = ("a" * 40, "")
             await self.click("st:version:refresh")
             self.assertIn("✅", self.q.edit_message_text.call_args.args[0])
             self.q.edit_message_text.side_effect = bot.BadRequest("Message is not modified")

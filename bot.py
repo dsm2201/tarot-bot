@@ -2457,6 +2457,9 @@ async def record_render_start(context):
     """Last observed startup only. Admin replies always use this process's SHA."""
     try:
         await sheets(STATE.put, "render_last_started_sha", version_info.RUNNING_SHA)
+        _, diagnostic = await version_info.lookup(probe=True)
+        await sheets(STATE.put, "render_version_check",
+                     f"{datetime.now(MSK):%Y-%m-%d %H:%M:%S} МСК / {version_info.RUNNING_SHA} / {diagnostic}")
     except Exception as exc:
         print("Render start marker unavailable:", type(exc).__name__, flush=True)
 
