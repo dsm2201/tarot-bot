@@ -1482,7 +1482,10 @@ def normalize_request_contact(value):
     if value.startswith("@"):
         username = value[1:]
     else:
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return None
         if (parsed.scheme.lower() != "https" or parsed.netloc.lower() not in ("t.me", "telegram.me")
                 or parsed.query or parsed.fragment):
             return None
