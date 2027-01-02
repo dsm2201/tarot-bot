@@ -6,6 +6,7 @@ import hashlib
 from storage import MSK, State, sheets
 import random
 import html
+import re
 import secrets
 from urllib.parse import urlparse, parse_qs
 import json
@@ -35,6 +36,8 @@ from gspread.auth import service_account_from_dict
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", "10000"))
+REQUEST_CONTACT_KEY = "request_contact_url"
+DEFAULT_REQUEST_CONTACT_URL = "https://t.me/Tatiataro18"
 
 
 USERS_CACHE = {'data': None, 'timestamp': 0}
@@ -96,6 +99,7 @@ def get_admin_keyboard():
         [InlineKeyboardButton("👥 Список пользователей →", callback_data="st:users_menu")],
         [InlineKeyboardButton("🔄 Обновить попытки", callback_data="st:reset_attempts")],
         [InlineKeyboardButton("🌿 Воронка от Тати", callback_data="st:series")],
+        [InlineKeyboardButton("🤝 Ссылка после заявки", callback_data="st:request_contact")],
         [InlineKeyboardButton("📤 Авторассылка →", callback_data="st:auto_nurture_menu")], # <-- НОВАЯ КНОПКА
         [InlineKeyboardButton("🔎 Версия бота", callback_data="st:version")],
     ])
@@ -1390,7 +1394,20 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode=ParseMode.MARKDOWN
             )
         
+    elif data == "st:request_contact":
+        context.user_data["request_contact_editor"] = {"chat": update.effective_chat.id}
+        current = await current_request_contact()
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Отмена", callback_data="st:menu")
+        ]])
+        await query.message.reply_text(
+            f"Сейчас после заявки отправляется {current}.\n"
+            "Отправьте новый контакт в формате @username или https://t.me/username.\n"
+            "Он сохранится в общих настройках и начнёт использоваться без перезапуска.",
+            reply_markup=keyboard)
+
     elif data == "st:menu":
+        context.user_data.pop("request_contact_editor", None)
         await query.message.reply_text(version_info.admin_title(), reply_markup=get_admin_keyboard())
 
     elif data == "st:reload_packs":
@@ -1459,8 +1476,65 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("st:"):
         await handle_stats_callback(update, context, data)
 
-# --- ОБНОВЛЁННЫЙ ОБРАБОТЧИК handle_text ---
-# Теперь он должен учитывать временный ввод текста для рассылки админом.
+# --- ОБРАБОТЧИК ЗАЯВОК ---
+def normalize_request_contact(value):
+    value = (value or "").strip()
+    if value.startswith("@"):
+        username = value[1:]
+    else:
+        parsed = urlparse(value)
+        if (parsed.scheme.lower() != "https" or parsed.netloc.lower() not in ("t.me", "telegram.me")
+                or parsed.query or parsed.fragment):
+            return None
+        username = parsed.path.strip("/")
+        if parsed.path not in (f"/{username}", f"/{username}/"):
+            return None
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+        return None
+    return f"https://t.me/{username}"
+
+
+def _read_request_contact():
+    if STATE.settings is None:
+        return DEFAULT_REQUEST_CONTACT_URL
+    rows = STATE.settings.get_all_values()
+    matches = [index for index, row in enumerate(rows, 1)
+               if row and row[0] == REQUEST_CONTACT_KEY and len(row) > 1]
+    if not matches:
+        return DEFAULT_REQUEST_CONTACT_URL
+    return normalize_request_contact(rows[matches[-1] - 1][1]) or DEFAULT_REQUEST_CONTACT_URL
+
+
+def _save_request_contact(value):
+    if STATE.settings is None:
+        raise RuntimeError("Settings storage unavailable")
+    rows = STATE.settings.get_all_values()
+    matches = [index for index, row in enumerate(rows, 1)
+               if row and row[0] == REQUEST_CONTACT_KEY]
+    if matches:
+        row_index = matches[-1]
+        STATE.settings.update(range_name=f"B{row_index}", values=[[value]], raw=True)
+    else:
+        result = STATE.settings.append_row([REQUEST_CONTACT_KEY, value], value_input_option="RAW")
+        row_index = STATE.appended(result)
+    STATE.rows[REQUEST_CONTACT_KEY] = row_index
+    STATE.data[REQUEST_CONTACT_KEY] = value
+
+
+async def current_request_contact():
+    try:
+        return await sheets(_read_request_contact)
+    except Exception as exc:
+        print("Request contact read failed", type(exc).__name__)
+        return normalize_request_contact(STATE.data.get(REQUEST_CONTACT_KEY)) or DEFAULT_REQUEST_CONTACT_URL
+
+
+def request_contact_keyboard(url):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✉️ Написать тарологу", url=url)
+    ]])
+
+
 async def begin_request(message, context, title):
     context.user_data.pop("mail_editor", None)
     context.user_data["request"] = {"title": title}
@@ -1472,6 +1546,7 @@ async def begin_request(message, context, title):
 
 async def cancel(update, context):
     context.user_data.pop("mail_editor", None)
+    context.user_data.pop("request_contact_editor", None)
     context.user_data.pop("request", None)
     await update.message.reply_text("Ввод отменён.")
 
@@ -1491,7 +1566,10 @@ async def confirm_request(update, context, data):
         row = await sheets(STATE.request, user.id, user.username or "", draft["title"], draft["text"])
     except Exception as exc:
         print("Request save failed", type(exc).__name__)
-        await q.message.reply_text("Не удалось подтвердить запись. Для связи напишите @Tatiataro18.")
+        contact_url = await current_request_contact()
+        await q.message.reply_text(
+            "Не удалось сохранить заявку. Напишите тарологу, чтобы договориться напрямую.",
+            reply_markup=request_contact_keyboard(contact_url))
         return
     STATE.data[f"lead:{user.id}"] = "new"
     if SERIES and funnel.active(STATE, user.id, datetime.now(MSK)):
@@ -1507,13 +1585,38 @@ async def confirm_request(update, context, data):
                 + draft["text"]), disable_web_page_preview=True)
         except Exception as exc:
             print("Request notification failed", type(exc).__name__)
-    await q.edit_message_text(f"Заявка №{row} записана. Для связи — @Tatiataro18.")
+    contact_url = await current_request_contact()
+    await q.edit_message_text(
+        f"Заявка №{row} записана. Чтобы обсудить расклад, напишите тарологу.",
+        reply_markup=request_contact_keyboard(contact_url))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- ОБЯЗАТЕЛЬНО В НАЧАЛЕ ФУНКЦИИ ---
     if not update.message:
         return
+    contact_editor = context.user_data.get("request_contact_editor")
+    if (contact_editor and update.effective_chat.type == "private"
+            and update.effective_user.id in ADMIN_IDS
+            and contact_editor["chat"] == update.effective_chat.id):
+        raw = (update.message.text or "").strip()
+        contact_url = normalize_request_contact(raw)
+        if not contact_url:
+            await update.message.reply_text(
+                "Не удалось распознать ссылку. Отправьте @username или HTTPS-ссылку вида https://t.me/username.")
+            return
+        try:
+            await sheets(_save_request_contact, contact_url)
+        except Exception as exc:
+            print("Request contact save failed", type(exc).__name__)
+            await update.message.reply_text("Не удалось сохранить ссылку в bot_settings. Попробуйте позже.")
+            return
+        context.user_data.pop("request_contact_editor", None)
+        await update.message.reply_text(
+            f"Ссылка сохранена. После заявки клиент получит кнопку «Написать тарологу» → {contact_url}",
+            reply_markup=get_admin_keyboard())
+        return
+
     editor = context.user_data.get("mail_editor")
     if editor and update.effective_user.id in ADMIN_IDS and editor["chat"] == update.effective_chat.id:
         text = (update.message.text or "").strip()
@@ -1569,6 +1672,7 @@ async def admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
     context.user_data.pop("mail_editor", None)
+    context.user_data.pop("request_contact_editor", None)
     user = update.effective_user
     if user.id not in ADMIN_IDS:
         await update.message.reply_text("❌ Только админ!")
